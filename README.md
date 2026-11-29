@@ -9,8 +9,33 @@ cluster.
 
 ## Status
 
-Milestone 2 is done: jobs persist to disk and survive a restart. The
-queue keeps the same API from Milestone 1.
+Milestone 3 is done: enqueue replicates across a 3-node Raft cluster,
+with leader-only writes. Leases, acks, and nacks are still local to
+each node.
+
+## Replication
+
+- Cluster layout: 3 nodes, each running a `cluster.Node` that wraps a
+  `queue.Queue` and a hashicorp/raft instance (`v1.7.3`). The nodes
+  elect a leader; the other two are followers. A node is configured
+  with its server ID, address, and data directory, and bootstraps with
+  the list of servers in the cluster.
+- How enqueue replicates: the leader assigns the job ID, encodes the
+  enqueue as a JSON command, and appends it to the Raft log with
+  `raft.Apply`. Once the entry commits, every node's FSM applies it to
+  its local queue, so all three nodes store the same job with the same
+  ID. The leader waits for the commit (up to 10 seconds) before
+  returning the job.
+- Followers reject writes: calling `Enqueue` on a follower returns
+  `ErrNotLeader`. Only the leader accepts new jobs.
+- Raft state on disk: the log and stable store live in a BoltDB file
+  (`raft.db`, via `hashicorp/raft-boltdb/v2` v2.3.1) inside the node's
+  data directory, with file snapshots alongside it. Tests use the
+  library's in-memory stores and transports instead.
+- Not built yet: snapshots carry no state, so log compaction is not
+  implemented. Lease, ack, and nack are not replicated; they stay
+  local to each node. There is no server wiring for the cluster yet,
+  so the 3-node cluster exists in tests, not as a runnable deployment.
 
 ## Persistence
 
@@ -33,6 +58,13 @@ queue keeps the same API from Milestone 1.
     and creates no duplicate.
   - At-least-once delivery: a leased job that is not acked before its
     lease expires becomes available for leasing again.
+- `internal/cluster`: a Raft-replicated node wrapping the queue.
+  - A 3-node cluster elects a leader and replicates every enqueue to
+    all nodes through the Raft log.
+  - Followers reject writes with `ErrNotLeader`; only the leader
+    enqueues.
+  - The FSM applies committed enqueue commands to each node's queue,
+    so replicas hold the same jobs with the same IDs.
 - `cmd/server`: a server entry point that starts the queue and waits for a
   shutdown signal.
 
@@ -40,7 +72,7 @@ queue keeps the same API from Milestone 1.
 
 1. Single-node queue (done)
 2. Persistence (done)
-3. Raft replication
+3. Raft replication (done)
 4. Leases and retries
 5. Metrics
 6. Load and chaos tests
