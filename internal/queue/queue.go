@@ -1,16 +1,19 @@
 // Package queue implements a single-node job queue with disk persistence.
 //
-// This is Milestone 2 of the go-job-queue project. Jobs are stored in a
-// BoltDB file and reloaded on startup, so a restarted server resumes with
-// its queue intact. There is no replication or network API yet. Delivery
-// is at-least-once: a leased job that is not acknowledged before its
-// lease expires becomes available for leasing again.
+// Jobs are stored in a BoltDB file and reloaded on startup, so a
+// restarted server resumes with its queue intact. Delivery is
+// at-least-once: a leased job that is not acknowledged before its lease
+// expires, or that the worker nacks, becomes available for leasing
+// again after a backoff delay, with its attempt count incremented.
+// After MaxAttempts failed attempts the job moves to a dead-letter
+// queue instead of being re-queued.
 package queue
 
 import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -33,9 +36,35 @@ type Job struct {
 // ErrNotFound is returned when an ack or nack names an unknown lease.
 var ErrNotFound = errors.New("queue: lease not found")
 
-// DefaultLeaseTimeout is the lease duration used by New when the caller
+// DefaultLeaseTimeout is the lease duration used when the caller
 // passes a non-positive timeout.
 const DefaultLeaseTimeout = 30 * time.Second
+
+// DefaultMaxAttempts is the number of failed attempts after which a
+// job moves to the dead-letter queue instead of being re-queued.
+const DefaultMaxAttempts = 3
+
+// DefaultRetryBackoff is the base delay before a failed job can be
+// leased again. The delay doubles after each failed attempt, up to
+// maxBackoff.
+const DefaultRetryBackoff = time.Second
+
+// maxBackoff caps the exponential retry delay.
+const maxBackoff = time.Minute
+
+// Config configures a Queue. A zero value in any field selects the
+// default for that field.
+type Config struct {
+	// LeaseTimeout is how long a lease lasts before the job becomes
+	// available again.
+	LeaseTimeout time.Duration
+	// MaxAttempts is the number of failed attempts after which a job
+	// moves to the dead-letter queue instead of being re-queued.
+	MaxAttempts int
+	// RetryBackoff is the base delay before a failed job can be
+	// leased again; it doubles after each failed attempt.
+	RetryBackoff time.Duration
+}
 
 type jobState struct {
 	job       Job
@@ -44,6 +73,13 @@ type jobState struct {
 	deadline  time.Time
 	completed bool
 	readySeq  uint64 // FIFO position while ready; 0 when leased
+	// notBefore is the earliest time the job may be leased again,
+	// set while it waits out its retry backoff. Zero when the job
+	// is ready or leased.
+	notBefore time.Time
+	// dead marks a job that exhausted its attempts and was moved to
+	// the dead-letter queue. Dead jobs are no longer in byID.
+	dead bool
 }
 
 // Queue is a thread-safe, single-node job queue. When opened with Open,
@@ -52,6 +88,8 @@ type jobState struct {
 type Queue struct {
 	mu           sync.Mutex
 	leaseTimeout time.Duration
+	maxAttempts  int
+	retryBackoff time.Duration
 	sweepEvery   time.Duration
 	db           *bbolt.DB // nil for in-memory queues
 
@@ -59,32 +97,50 @@ type Queue struct {
 	byKey        map[string]string // idempotency key -> job ID
 	ready        []string          // job IDs waiting to be leased, FIFO order
 	leased       map[string]string // lease ID -> job ID
+	dead         []string          // dead-lettered job IDs, in order
+	deadJobs     map[string]Job    // dead-lettered job ID -> job
 	nextReadySeq uint64
 
 	stopCh chan struct{}
 	doneCh chan struct{}
 }
 
-// New returns an empty in-memory Queue. A non-positive leaseTimeout
-// selects DefaultLeaseTimeout. The queue runs a background sweeper that
-// returns expired leases to the ready list; call Stop to shut it down.
+// New returns an empty in-memory Queue with default retry settings. A
+// non-positive leaseTimeout selects DefaultLeaseTimeout. The queue runs
+// a background sweeper that returns expired leases to the ready list;
+// call Stop to shut it down.
 func New(leaseTimeout time.Duration) *Queue {
-	return newQueue(leaseTimeout, nil)
+	return NewWithConfig(Config{LeaseTimeout: leaseTimeout})
+}
+
+// NewWithConfig returns an empty in-memory Queue configured by cfg. A
+// zero value in any field selects the default for that field.
+func NewWithConfig(cfg Config) *Queue {
+	return newQueue(cfg, nil)
 }
 
 // newQueue builds a Queue, optionally backed by db. The caller must hold
 // no lock; Open loads stored jobs after this returns.
-func newQueue(leaseTimeout time.Duration, db *bbolt.DB) *Queue {
-	if leaseTimeout <= 0 {
-		leaseTimeout = DefaultLeaseTimeout
+func newQueue(cfg Config, db *bbolt.DB) *Queue {
+	if cfg.LeaseTimeout <= 0 {
+		cfg.LeaseTimeout = DefaultLeaseTimeout
+	}
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = DefaultMaxAttempts
+	}
+	if cfg.RetryBackoff <= 0 {
+		cfg.RetryBackoff = DefaultRetryBackoff
 	}
 	q := &Queue{
-		leaseTimeout: leaseTimeout,
-		sweepEvery:   leaseTimeout / 2,
+		leaseTimeout: cfg.LeaseTimeout,
+		maxAttempts:  cfg.MaxAttempts,
+		retryBackoff: cfg.RetryBackoff,
+		sweepEvery:   cfg.LeaseTimeout / 2,
 		db:           db,
 		byID:         make(map[string]*jobState),
 		byKey:        make(map[string]string),
 		leased:       make(map[string]string),
+		deadJobs:     make(map[string]Job),
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 	}
@@ -167,7 +223,9 @@ func (q *Queue) Lease() (job Job, leaseID string, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	q.reclaimExpiredLocked(time.Now())
+	now := time.Now()
+	q.reclaimExpiredLocked(now)
+	q.promoteWaitingLocked(now)
 	if len(q.ready) == 0 {
 		return Job{}, "", false
 	}
@@ -179,6 +237,7 @@ func (q *Queue) Lease() (job Job, leaseID string, ok bool) {
 	st.leaseID = newID()
 	st.deadline = time.Now().Add(q.leaseTimeout)
 	st.readySeq = 0
+	st.notBefore = time.Time{}
 	st.job.Attempts++
 	q.leased[st.leaseID] = id
 	q.persistLocked(st)
@@ -207,8 +266,10 @@ func (q *Queue) Ack(leaseID string) error {
 	return nil
 }
 
-// Nack returns the job held under leaseID to the ready list so it can be
-// leased again. It returns ErrNotFound when no live lease matches.
+// Nack records a failed attempt for the job held under leaseID. The
+// job waits out its retry backoff before it can be leased again, or
+// moves to the dead-letter queue when it has used up its attempts. It
+// returns ErrNotFound when no live lease matches.
 func (q *Queue) Nack(leaseID string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -217,16 +278,21 @@ func (q *Queue) Nack(leaseID string) error {
 	if !ok {
 		return ErrNotFound
 	}
-	delete(q.leased, leaseID)
-	st := q.byID[id]
-	st.leased = false
-	st.leaseID = ""
-	st.deadline = time.Time{}
-	st.readySeq = q.nextReadySeq
-	q.nextReadySeq++
-	q.ready = append(q.ready, id)
-	q.persistLocked(st)
+	q.failLocked(q.byID[id], time.Now())
 	return nil
+}
+
+// ListDeadLetter returns the jobs that exhausted their attempts, in
+// the order they were dead-lettered.
+func (q *Queue) ListDeadLetter() []Job {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	out := make([]Job, 0, len(q.dead))
+	for _, id := range q.dead {
+		out = append(out, q.deadJobs[id])
+	}
+	return out
 }
 
 // Get returns the job with the given ID, reporting whether it exists.
@@ -248,22 +314,82 @@ func (q *Queue) Len() int {
 	return len(q.byID)
 }
 
-// reclaimExpiredLocked returns leased jobs whose deadline has passed to
-// the ready list. The caller must hold q.mu.
+// reclaimExpiredLocked returns leased jobs whose deadline has passed
+// to the retry path: each counts as a failed attempt. The caller must
+// hold q.mu.
 func (q *Queue) reclaimExpiredLocked(now time.Time) {
-	for leaseID, id := range q.leased {
+	for _, id := range q.leased {
 		st := q.byID[id]
 		if now.After(st.deadline) {
-			delete(q.leased, leaseID)
-			st.leased = false
-			st.leaseID = ""
-			st.deadline = time.Time{}
-			st.readySeq = q.nextReadySeq
-			q.nextReadySeq++
-			q.ready = append(q.ready, id)
-			q.persistLocked(st)
+			q.failLocked(st, now)
 		}
 	}
+}
+
+// failLocked handles one failed attempt for a leased job: its lease
+// expired or the worker nacked it. When the job has used up its
+// attempts it moves to the dead-letter queue; otherwise it waits out a
+// backoff delay before it can be leased again. The caller must hold
+// q.mu, and the job must be leased.
+func (q *Queue) failLocked(st *jobState, now time.Time) {
+	delete(q.leased, st.leaseID)
+	st.leased = false
+	st.leaseID = ""
+	st.deadline = time.Time{}
+	if st.job.Attempts >= q.maxAttempts {
+		q.deadLetterLocked(st)
+		return
+	}
+	st.notBefore = now.Add(q.backoffFor(st.job.Attempts))
+	st.readySeq = q.nextReadySeq
+	q.nextReadySeq++
+	q.persistLocked(st)
+}
+
+// deadLetterLocked moves st out of the live queue and into the
+// dead-letter queue. The caller must hold q.mu.
+func (q *Queue) deadLetterLocked(st *jobState) {
+	delete(q.byID, st.job.ID)
+	if st.job.IdempotencyKey != "" {
+		delete(q.byKey, st.job.IdempotencyKey)
+	}
+	st.dead = true
+	q.dead = append(q.dead, st.job.ID)
+	q.deadJobs[st.job.ID] = st.job
+	q.persistLocked(st)
+}
+
+// promoteWaitingLocked moves jobs whose backoff has elapsed to the
+// ready list, in the order they failed. The caller must hold q.mu.
+func (q *Queue) promoteWaitingLocked(now time.Time) {
+	var waiting []*jobState
+	for _, st := range q.byID {
+		if !st.leased && !st.notBefore.IsZero() && !now.Before(st.notBefore) {
+			waiting = append(waiting, st)
+		}
+	}
+	sort.Slice(waiting, func(i, j int) bool { return waiting[i].readySeq < waiting[j].readySeq })
+	for _, st := range waiting {
+		st.notBefore = time.Time{}
+		st.readySeq = q.nextReadySeq
+		q.nextReadySeq++
+		q.ready = append(q.ready, st.job.ID)
+		q.persistLocked(st)
+	}
+}
+
+// backoffFor returns the retry delay after the given number of failed
+// attempts: the base backoff doubled after each attempt, capped at
+// maxBackoff.
+func (q *Queue) backoffFor(attempts int) time.Duration {
+	d := q.retryBackoff
+	for i := 1; i < attempts; i++ {
+		d *= 2
+		if d >= maxBackoff {
+			return maxBackoff
+		}
+	}
+	return d
 }
 
 func (q *Queue) sweepLoop() {
@@ -277,6 +403,7 @@ func (q *Queue) sweepLoop() {
 		case now := <-t.C:
 			q.mu.Lock()
 			q.reclaimExpiredLocked(now)
+			q.promoteWaitingLocked(now)
 			q.mu.Unlock()
 		}
 	}

@@ -72,15 +72,24 @@ func TestNackMakesJobAvailableAgain(t *testing.T) {
 		t.Fatalf("nack failed: %v", err)
 	}
 
-	leased, _, ok := q.Lease()
-	if !ok {
-		t.Fatal("nacked job must be available for lease again")
-	}
-	if leased.ID != enqueued.ID {
-		t.Fatalf("leased job %q after nack, want %q", leased.ID, enqueued.ID)
-	}
-	if leased.Attempts != 2 {
-		t.Fatalf("leased job attempts = %d after nack, want 2", leased.Attempts)
+	// The nacked job is available again once its retry backoff has
+	// elapsed.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		leased, _, ok := q.Lease()
+		if ok {
+			if leased.ID != enqueued.ID {
+				t.Fatalf("leased job %q after nack, want %q", leased.ID, enqueued.ID)
+			}
+			if leased.Attempts != 2 {
+				t.Fatalf("leased job attempts = %d after nack, want 2", leased.Attempts)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("nacked job never became available again")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
