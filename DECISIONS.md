@@ -2,6 +2,70 @@
 
 A log of design decisions for go-job-queue. Newest first.
 
+## 2026-12-05: Retry design: exponential backoff, attempt counting (Milestone 4)
+
+- Choice: a failed job waits out a retry backoff before it can be
+  leased again. The delay starts at `RetryBackoff` (default 1s) and
+  doubles after each failed attempt, capped at 1 minute. Attempts are
+  counted per lease: `Lease` increments `Job.Attempts`, so a nack and
+  an expired lease each count as one failed attempt. The default
+  `MaxAttempts` is 3. Both settings live in `queue.Config` and a zero
+  value in either field selects the default.
+- Alternatives considered: retrying immediately with no delay; a fixed
+  delay on every retry; counting attempts only on nack and treating a
+  lease timeout as a free retry; and unlimited retries with no cap.
+- Why exponential backoff: a job that fails is usually failing for a
+  reason that will not clear in milliseconds, so an immediate retry
+  burns worker time on the same failure and can crowd out healthy
+  jobs. Doubling the delay gives a transient fault time to clear while
+  keeping the first retry fast. The 1-minute cap bounds the wait so a
+  persistently failing job still gets retried on a sane schedule
+  instead of backing off for hours. Counting both nacks and lease
+  timeouts as attempts keeps one rule for "the worker did not finish
+  this job": a worker that crashes mid-job and one that reports
+  failure are the same failure from the queue's point of view, so
+  treating them differently would let a crashing worker retry forever
+  while a honest nack is capped. A fixed delay was rejected because it
+  cannot distinguish a first failure from a fifth. Unlimited retries
+  were rejected because a job that can never succeed would hold its
+  place in the queue forever; that case belongs in the dead-letter
+  queue instead.
+- Scope accepted: there is no jitter on the backoff and no per-job
+  retry policy. Leases stay local to each node, so retry state is not
+  replicated; that follows the Milestone 3 scope.
+
+## 2026-12-05: Dead-letter queue after MaxAttempts failures (Milestone 4)
+
+- Choice: when a failed job has used up its attempts
+  (`Attempts >= MaxAttempts`), it moves to a dead-letter queue
+  instead of being re-queued. Dead-lettered jobs are listed with
+  `Queue.ListDeadLetter`, which returns them in the order they were
+  dead-lettered, with their final attempt count attached. A
+  dead-lettered job leaves the live queue and frees its idempotency
+  key, so the same key can be enqueued again. Dead-letter state is
+  persisted in BoltDB alongside the live jobs and survives restarts.
+- Alternatives considered: deleting the job outright after its last
+  failure; keeping it in the live queue with an ever-growing backoff;
+  retrying it forever; and moving it to a separate BoltDB bucket or
+  file.
+- Why a dead-letter queue: deleting the job would destroy the only
+  record of work that never completed, and the operator would have no
+  way to find out what failed or to retry it by hand. Keeping it in
+  the live queue would keep a job that has already failed N times in
+  the retry loop, where it competes with jobs that can still succeed.
+  Listing in dead-letter order gives the operator a simple audit
+  trail: the oldest failures first, with the attempt count showing how
+  many times each was tried. Freeing the idempotency key matters
+  because a dead-lettered job is done as far as the queue is
+  concerned; the caller should be able to submit the same work again
+  without the queue returning the dead job. Persisting the dead-letter
+  list with the same store and the same write-on-mutation rule as the
+  live queue means a crash cannot lose the failure record either.
+- Scope accepted: there is no API to requeue a dead-lettered job or
+  to purge the dead-letter queue yet. The operator reads the list and
+  decides what to do with each job; requeue and purge land in a later
+  milestone.
+
 ## 2026-11-29: Replicate enqueue commands through the Raft log (Milestone 3)
 
 - Choice: enqueue is replicated by appending a JSON command
