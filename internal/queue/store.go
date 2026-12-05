@@ -3,13 +3,12 @@
 // Every mutation writes the affected job record to a single bucket in
 // dir/queue.db before the mutation is visible to callers, and Open loads
 // all stored records back so a restarted server resumes with its queue
-// intact. A record holds the job, its state (pending or leased), the
-// live lease ID and deadline when leased, and a ReadySeq number that
-// preserves FIFO order across restarts.
+// intact. A record holds the job, its state (pending, leased, or dead),
+// the live lease ID and deadline when leased, the retry backoff time
+// when the job is waiting, and a ReadySeq number that preserves FIFO
+// order across restarts.
 //
-// States "done" and "dead" have no stored form yet: Ack deletes the
-// record, and there is no retry limit or dead-letter handling in this
-// milestone, so no job can be dead. That changes when retries land.
+// State "done" has no stored form: Ack deletes the record.
 package queue
 
 import (
@@ -32,10 +31,13 @@ type storedJob struct {
 	IdempotencyKey string
 	Payload        []byte
 	Attempts       int
-	State          string // "pending" or "leased"
+	State          string // "pending", "leased", or "dead"
 	LeaseID        string
 	Deadline       time.Time
 	ReadySeq       uint64 // position in the ready list; 0 when not ready
+	// NotBefore is the earliest time a waiting job may be leased
+	// again, set while it waits out its retry backoff.
+	NotBefore time.Time
 }
 
 // Open returns a Queue backed by the BoltDB file in dir, loading any
@@ -44,6 +46,12 @@ type storedJob struct {
 // returns expired leases to the ready list; call Close to shut it down
 // and close the database.
 func Open(dir string, leaseTimeout time.Duration) (*Queue, error) {
+	return OpenWithConfig(dir, Config{LeaseTimeout: leaseTimeout})
+}
+
+// OpenWithConfig is Open with a full Config. A zero value in any field
+// selects the default for that field.
+func OpenWithConfig(dir string, cfg Config) (*Queue, error) {
 	if dir == "" {
 		return nil, errors.New("queue: data directory must not be empty")
 	}
@@ -54,7 +62,7 @@ func Open(dir string, leaseTimeout time.Duration) (*Queue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queue: open database: %w", err)
 	}
-	q := newQueue(leaseTimeout, db)
+	q := newQueue(cfg, db)
 	q.mu.Lock()
 	err = q.loadLocked()
 	q.mu.Unlock()
@@ -103,12 +111,15 @@ func (q *Queue) loadLocked() error {
 		// expired leases rejoin behind them.
 		ready := make([]storedJob, 0, len(records))
 		leased := make([]storedJob, 0, len(records))
+		dead := make([]storedJob, 0, len(records))
 		for _, rec := range records {
 			switch rec.State {
 			case "pending":
 				ready = append(ready, rec)
 			case "leased":
 				leased = append(leased, rec)
+			case "dead":
+				dead = append(dead, rec)
 			default:
 				return fmt.Errorf("queue: unknown stored state %q for job %s", rec.State, rec.ID)
 			}
@@ -122,16 +133,24 @@ func (q *Queue) loadLocked() error {
 		}
 		for _, rec := range leased {
 			if now.After(rec.Deadline) {
-				// The lease expired while the server was down: the job
-				// is ready again, behind the jobs that were ready.
-				rec.State = "pending"
-				rec.LeaseID = ""
-				rec.Deadline = time.Time{}
-				q.restoreLocked(rec, true)
-				q.persistLocked(q.byID[rec.ID])
+				// The lease expired while the server was down: that
+				// counts as a failed attempt.
+				if rec.Attempts >= q.maxAttempts {
+					q.restoreDeadLocked(rec)
+				} else {
+					rec.State = "pending"
+					rec.LeaseID = ""
+					rec.Deadline = time.Time{}
+					rec.NotBefore = now.Add(q.backoffFor(rec.Attempts))
+					q.restoreLocked(rec, true)
+					q.persistLocked(q.byID[rec.ID])
+				}
 			} else {
 				q.restoreLocked(rec, false)
 			}
+		}
+		for _, rec := range dead {
+			q.restoreDeadLocked(rec)
 		}
 		return nil
 	})
@@ -139,7 +158,9 @@ func (q *Queue) loadLocked() error {
 
 // restoreLocked inserts one stored record into the in-memory indexes.
 // When requeue is true the job joins the back of the ready list with a
-// fresh sequence number; otherwise its stored ReadySeq is kept.
+// fresh sequence number; otherwise its stored ReadySeq is kept. A
+// pending job whose backoff has not elapsed yet is restored as waiting
+// instead of ready; the sweeper promotes it when the delay has passed.
 func (q *Queue) restoreLocked(rec storedJob, requeue bool) {
 	job := Job{
 		ID:             rec.ID,
@@ -148,11 +169,12 @@ func (q *Queue) restoreLocked(rec storedJob, requeue bool) {
 		Attempts:       rec.Attempts,
 	}
 	st := &jobState{
-		job:      job,
-		leased:   rec.State == "leased",
-		leaseID:  rec.LeaseID,
-		deadline: rec.Deadline,
-		readySeq: rec.ReadySeq,
+		job:       job,
+		leased:    rec.State == "leased",
+		leaseID:   rec.LeaseID,
+		deadline:  rec.Deadline,
+		readySeq:  rec.ReadySeq,
+		notBefore: rec.NotBefore,
 	}
 	q.byID[rec.ID] = st
 	if rec.IdempotencyKey != "" {
@@ -166,10 +188,26 @@ func (q *Queue) restoreLocked(rec storedJob, requeue bool) {
 		} else if rec.ReadySeq >= q.nextReadySeq {
 			q.nextReadySeq = rec.ReadySeq + 1
 		}
-		q.ready = append(q.ready, rec.ID)
+		if rec.NotBefore.IsZero() || !rec.NotBefore.After(time.Now()) {
+			st.notBefore = time.Time{}
+			q.ready = append(q.ready, rec.ID)
+		}
 	case "leased":
 		q.leased[rec.LeaseID] = rec.ID
 	}
+}
+
+// restoreDeadLocked inserts one stored dead-letter record into the
+// dead-letter queue. The caller must hold q.mu.
+func (q *Queue) restoreDeadLocked(rec storedJob) {
+	job := Job{
+		ID:             rec.ID,
+		IdempotencyKey: rec.IdempotencyKey,
+		Payload:        rec.Payload,
+		Attempts:       rec.Attempts,
+	}
+	q.dead = append(q.dead, rec.ID)
+	q.deadJobs[rec.ID] = job
 }
 
 // persistLocked writes one job's current record to disk. It is a no-op
@@ -187,8 +225,11 @@ func (q *Queue) persistLocked(st *jobState) {
 		LeaseID:        st.leaseID,
 		Deadline:       st.deadline,
 		ReadySeq:       st.readySeq,
+		NotBefore:      st.notBefore,
 	}
-	if st.leased {
+	if st.dead {
+		rec.State = "dead"
+	} else if st.leased {
 		rec.State = "leased"
 	} else {
 		rec.State = "pending"

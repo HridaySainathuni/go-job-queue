@@ -9,9 +9,10 @@ cluster.
 
 ## Status
 
-Milestone 3 is done: enqueue replicates across a 3-node Raft cluster,
-with leader-only writes. Leases, acks, and nacks are still local to
-each node.
+Milestone 4 is done: leases expire and count as failed attempts,
+failed jobs retry with exponential backoff, and jobs that exhaust
+their attempts move to a dead-letter queue. Leases, acks, and nacks
+are still local to each node.
 
 ## Replication
 
@@ -37,6 +38,31 @@ each node.
   local to each node. There is no server wiring for the cluster yet,
   so the 3-node cluster exists in tests, not as a runnable deployment.
 
+## Leases and retries
+
+- Lease timeouts: a leased job must be acked before its lease
+  expires (default 30 seconds). If the lease expires, the job counts
+  as a failed attempt and becomes eligible for leasing again. A
+  background sweeper reclaims expired leases; `Lease` also reclaims
+  them on the spot.
+- Retry backoff: a failed job waits before it can be leased again.
+  The delay starts at `RetryBackoff` (default 1 second) and doubles
+  after each failed attempt, capped at 1 minute. A nack and an expired
+  lease both count as a failed attempt. Attempts are counted per
+  lease: each `Lease` increments the job's attempt count.
+- Dead-letter queue: after `MaxAttempts` failed attempts (default 3),
+  the job moves to a dead-letter queue instead of being re-queued.
+  List it with `Queue.ListDeadLetter`, which returns the dead-lettered
+  jobs in the order they were dead-lettered, with their final attempt
+  count attached. A dead-lettered job leaves the live queue and frees
+  its idempotency key, so the same key can be enqueued again. There is
+  no API to requeue or purge dead-lettered jobs yet.
+- Configuration: set `MaxAttempts` and `RetryBackoff` in
+  `queue.Config` when opening the queue. A zero value in either field
+  selects the default.
+- Persistence: retry and dead-letter state are written to BoltDB on
+  every mutation, like the rest of the queue, and survive restarts.
+
 ## Persistence
 
 - Backend: BoltDB (`go.etcd.io/bbolt` v1.4.0), a single embedded
@@ -58,6 +84,9 @@ each node.
     and creates no duplicate.
   - At-least-once delivery: a leased job that is not acked before its
     lease expires becomes available for leasing again.
+  - Retries and dead-letter queue: a failed job retries with
+    exponential backoff, and after `MaxAttempts` failures it moves to
+    a dead-letter queue listed by `ListDeadLetter`.
 - `internal/cluster`: a Raft-replicated node wrapping the queue.
   - A 3-node cluster elects a leader and replicates every enqueue to
     all nodes through the Raft log.
@@ -73,7 +102,7 @@ each node.
 1. Single-node queue (done)
 2. Persistence (done)
 3. Raft replication (done)
-4. Leases and retries
+4. Leases and retries (done)
 5. Metrics
 6. Load and chaos tests
 7. Design writeup
