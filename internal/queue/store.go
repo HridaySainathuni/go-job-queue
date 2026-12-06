@@ -65,6 +65,7 @@ func OpenWithConfig(dir string, cfg Config) (*Queue, error) {
 	q := newQueue(cfg, db)
 	q.mu.Lock()
 	err = q.loadLocked()
+	q.updateDepthLocked()
 	q.mu.Unlock()
 	if err != nil {
 		db.Close()
