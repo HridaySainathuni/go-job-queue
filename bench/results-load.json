@@ -1,0 +1,60 @@
+{
+  "date": "2026-12-10T15:18:30Z",
+  "go_version": "go1.23.4",
+  "goos": "linux",
+  "goarch": "amd64",
+  "num_cpu": 4,
+  "queue_mode": "persistent BoltDB queue in a fresh temp directory per level",
+  "payload_bytes": 64,
+  "seconds_per_level": 3,
+  "results": [
+    {
+      "workers": 1,
+      "duration_seconds": 3.00003747,
+      "jobs_completed": 30318,
+      "throughput_jobs_per_sec": 10105.873777636518,
+      "iteration_p50_ms": 0.050836,
+      "iteration_p99_ms": 0.333429,
+      "enqueue_p50_ms": 0.017937,
+      "enqueue_p99_ms": 0.120661,
+      "lease_p50_ms": 0.017996,
+      "lease_p99_ms": 0.108553,
+      "ack_p50_ms": 0.014331,
+      "ack_p99_ms": 0.091527,
+      "duplicate_acks": 0,
+      "enqueued_never_acked": 0
+    },
+    {
+      "workers": 8,
+      "duration_seconds": 3.000298912,
+      "jobs_completed": 23304,
+      "throughput_jobs_per_sec": 7767.226094304567,
+      "iteration_p50_ms": 0.070415,
+      "iteration_p99_ms": 35.033997,
+      "enqueue_p50_ms": 0.023555,
+      "enqueue_p99_ms": 2.7115,
+      "lease_p50_ms": 0.023375,
+      "lease_p99_ms": 2.637499,
+      "ack_p50_ms": 0.019289,
+      "ack_p99_ms": 2.508526,
+      "duplicate_acks": 0,
+      "enqueued_never_acked": 0
+    },
+    {
+      "workers": 32,
+      "duration_seconds": 3.003712944,
+      "jobs_completed": 17419,
+      "throughput_jobs_per_sec": 5799.15601948413,
+      "iteration_p50_ms": 3.659921,
+      "iteration_p99_ms": 47.563828,
+      "enqueue_p50_ms": 1.135591,
+      "enqueue_p99_ms": 42.653867,
+      "lease_p50_ms": 1.137604,
+      "lease_p99_ms": 42.690631,
+      "ack_p50_ms": 1.125695,
+      "ack_p99_ms": 42.584232,
+      "duplicate_acks": 0,
+      "enqueued_never_acked": 0
+    }
+  ]
+}
