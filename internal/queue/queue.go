@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"go.etcd.io/bbolt"
+
+	"github.com/HridaySainathuni/go-job-queue/internal/metrics"
 )
 
 // Job is a unit of work held by the queue.
@@ -64,6 +66,9 @@ type Config struct {
 	// RetryBackoff is the base delay before a failed job can be
 	// leased again; it doubles after each failed attempt.
 	RetryBackoff time.Duration
+	// Metrics is the Prometheus metrics set the queue reports to. A
+	// nil value selects a fresh private set.
+	Metrics *metrics.Metrics
 }
 
 type jobState struct {
@@ -100,6 +105,7 @@ type Queue struct {
 	dead         []string          // dead-lettered job IDs, in order
 	deadJobs     map[string]Job    // dead-lettered job ID -> job
 	nextReadySeq uint64
+	m            *metrics.Metrics
 
 	stopCh chan struct{}
 	doneCh chan struct{}
@@ -131,6 +137,9 @@ func newQueue(cfg Config, db *bbolt.DB) *Queue {
 	if cfg.RetryBackoff <= 0 {
 		cfg.RetryBackoff = DefaultRetryBackoff
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics.New()
+	}
 	q := &Queue{
 		leaseTimeout: cfg.LeaseTimeout,
 		maxAttempts:  cfg.MaxAttempts,
@@ -141,6 +150,7 @@ func newQueue(cfg Config, db *bbolt.DB) *Queue {
 		byKey:        make(map[string]string),
 		leased:       make(map[string]string),
 		deadJobs:     make(map[string]Job),
+		m:            cfg.Metrics,
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 	}
@@ -155,6 +165,17 @@ func newQueue(cfg Config, db *bbolt.DB) *Queue {
 func (q *Queue) Stop() {
 	close(q.stopCh)
 	<-q.doneCh
+}
+
+// Metrics returns the Prometheus metrics set this queue reports to.
+func (q *Queue) Metrics() *metrics.Metrics {
+	return q.m
+}
+
+// updateDepthLocked refreshes the queue depth gauge from the live job
+// counts. The caller must hold q.mu.
+func (q *Queue) updateDepthLocked() {
+	q.m.SetDepth(len(q.ready), len(q.leased), len(q.dead))
 }
 
 // Enqueue adds a job carrying payload to the queue and returns it. When
@@ -184,6 +205,8 @@ func (q *Queue) Enqueue(payload []byte, idempotencyKey string) Job {
 	}
 	q.ready = append(q.ready, id)
 	q.persistLocked(st)
+	q.m.Enqueued.Inc()
+	q.updateDepthLocked()
 	return job
 }
 
@@ -213,6 +236,8 @@ func (q *Queue) EnqueueApplied(job Job) Job {
 	}
 	q.ready = append(q.ready, job.ID)
 	q.persistLocked(st)
+	q.m.Enqueued.Inc()
+	q.updateDepthLocked()
 	return job
 }
 
@@ -241,6 +266,8 @@ func (q *Queue) Lease() (job Job, leaseID string, ok bool) {
 	st.job.Attempts++
 	q.leased[st.leaseID] = id
 	q.persistLocked(st)
+	q.m.Leased.Inc()
+	q.updateDepthLocked()
 	return st.job, st.leaseID, true
 }
 
@@ -263,6 +290,8 @@ func (q *Queue) Ack(leaseID string) error {
 		delete(q.byKey, st.job.IdempotencyKey)
 	}
 	q.deleteLocked(id)
+	q.m.Acked.Inc()
+	q.updateDepthLocked()
 	return nil
 }
 
@@ -279,6 +308,8 @@ func (q *Queue) Nack(leaseID string) error {
 		return ErrNotFound
 	}
 	q.failLocked(q.byID[id], time.Now())
+	q.m.Nacked.Inc()
+	q.updateDepthLocked()
 	return nil
 }
 
@@ -321,6 +352,7 @@ func (q *Queue) reclaimExpiredLocked(now time.Time) {
 	for _, id := range q.leased {
 		st := q.byID[id]
 		if now.After(st.deadline) {
+			q.m.LeaseExpirations.Inc()
 			q.failLocked(st, now)
 		}
 	}
@@ -357,6 +389,7 @@ func (q *Queue) deadLetterLocked(st *jobState) {
 	q.dead = append(q.dead, st.job.ID)
 	q.deadJobs[st.job.ID] = st.job
 	q.persistLocked(st)
+	q.m.DeadLettered.Inc()
 }
 
 // promoteWaitingLocked moves jobs whose backoff has elapsed to the
@@ -404,6 +437,7 @@ func (q *Queue) sweepLoop() {
 			q.mu.Lock()
 			q.reclaimExpiredLocked(now)
 			q.promoteWaitingLocked(now)
+			q.updateDepthLocked()
 			q.mu.Unlock()
 		}
 	}

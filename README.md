@@ -9,10 +9,10 @@ cluster.
 
 ## Status
 
-Milestone 4 is done: leases expire and count as failed attempts,
-failed jobs retry with exponential backoff, and jobs that exhaust
-their attempts move to a dead-letter queue. Leases, acks, and nacks
-are still local to each node.
+Milestone 5 is done: the queue exports Prometheus counters for
+enqueue, lease, ack, nack, dead-letter, and lease-expiration events,
+plus a queue-depth gauge, served at `/metrics` on port 9090 by
+default. Leases, acks, and nacks are still local to each node.
 
 ## Replication
 
@@ -63,6 +63,22 @@ are still local to each node.
 - Persistence: retry and dead-letter state are written to BoltDB on
   every mutation, like the rest of the queue, and survive restarts.
 
+## Metrics
+
+- Endpoint: `cmd/server` serves Prometheus text format at `/metrics`.
+  The default address is `:9090`; pass `-metrics-addr` to change it.
+- Counters: `jobqueue_jobs_enqueued_total`,
+  `jobqueue_jobs_leased_total`, `jobqueue_jobs_acked_total`,
+  `jobqueue_jobs_nacked_total`,
+  `jobqueue_jobs_dead_lettered_total`, and
+  `jobqueue_lease_expirations_total`.
+- Depth gauge: `jobqueue_queue_depth` is labelled by `state` with
+  `ready`, `leased`, and `dead` series.
+- Each queue owns a private Prometheus registry, so tests and
+  multiple queues in one process do not collide.
+- Not built yet: a Grafana dashboard. The metrics are ready to scrape,
+  but no dashboard JSON ships in this milestone.
+
 ## Persistence
 
 - Backend: BoltDB (`go.etcd.io/bbolt` v1.4.0), a single embedded
@@ -94,8 +110,10 @@ are still local to each node.
     enqueues.
   - The FSM applies committed enqueue commands to each node's queue,
     so replicas hold the same jobs with the same IDs.
-- `cmd/server`: a server entry point that starts the queue and waits for a
-  shutdown signal.
+- `internal/metrics`: Prometheus counters and a queue-depth gauge on a
+  private registry.
+- `cmd/server`: a server entry point that starts the queue, serves
+  `/metrics`, and waits for a shutdown signal.
 
 ## Planned milestones
 
@@ -103,7 +121,7 @@ are still local to each node.
 2. Persistence (done)
 3. Raft replication (done)
 4. Leases and retries (done)
-5. Metrics
+5. Metrics (done)
 6. Load and chaos tests
 7. Design writeup
 

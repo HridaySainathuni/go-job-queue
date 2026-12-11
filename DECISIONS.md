@@ -2,6 +2,27 @@
 
 A log of design decisions for go-job-queue. Newest first.
 
+## 2026-12-09: Prometheus metrics on a private registry (Milestone 5)
+
+- Choice: queue operations update Prometheus counters for enqueue,
+  lease, ack, nack, dead-letter, and lease expiration events. A
+  `jobqueue_queue_depth` gauge reports ready, leased, and dead jobs.
+  `cmd/server` serves the registry at `/metrics`, on `:9090` by
+  default and configurable with `-metrics-addr`.
+- Alternatives considered: hand-written counters with a custom text
+  endpoint; OpenTelemetry metrics; and registering everything on the
+  Prometheus default registry.
+- Why Prometheus: it is the standard scrape format for Go services,
+  so the queue works with existing Prometheus and Grafana setups
+  without a custom exporter. A private registry per queue avoids
+  duplicate-registration panics when tests or multiple queues run in
+  one process. Hand-written counters would still need correct text
+  exposition and label handling. OpenTelemetry is a larger dependency
+  than this milestone needs.
+- Scope accepted: counters are process-local and reset on restart,
+  which matches normal Prometheus counter semantics. No Grafana
+  dashboard ships yet; the scrape endpoint is the deliverable here.
+
 ## 2026-12-05: Retry design: exponential backoff, attempt counting (Milestone 4)
 
 - Choice: a failed job waits out a retry backoff before it can be
