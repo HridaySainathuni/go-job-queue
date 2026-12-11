@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-11T19:45:23Z",
+  "go_version": "go1.23.4",
+  "command": "go test ./internal/cluster/ -run TestChaos -count=1 -v (via bench/chaos.sh)",
+  "partition_method": "raft transport layer (hashicorp/raft in-memory transport disconnect, both directions); not toxiproxy, not iptables",
+  "accounting_note": "leases and acks are local to each node, so exactly-once completion is counted by draining the leader queue; every surviving replica is separately checked to hold each job exactly once",
+  "results": [
+    {
+      "scenario": "kill_leader",
+      "passed": true,
+      "recovery_ms": 1916.582889,
+      "recovery_definition": "leader shutdown start to first post-kill batch of 10 enqueues committed on the new leader",
+      "jobs_enqueued": 20,
+      "jobs_completed_exactly_once": 20,
+      "jobs_lost": 0,
+      "duplicate_jobs": 0,
+      "cluster_nodes": 3,
+      "detail": "10 jobs enqueued before the kill and 10 after; both survivors held all 20; drained from new leader exactly once"
+    },
+    {
+      "scenario": "kill_follower",
+      "passed": true,
+      "recovery_ms": 1.016314,
+      "recovery_definition": "follower shutdown start to post-kill batch of 10 enqueues committed on the unchanged leader; no disruption expected",
+      "jobs_enqueued": 20,
+      "jobs_completed_exactly_once": 20,
+      "jobs_lost": 0,
+      "duplicate_jobs": 0,
+      "cluster_nodes": 3,
+      "detail": "leader unchanged; 10 jobs before and 10 after the kill; both survivors held all 20; drained from leader exactly once"
+    },
+    {
+      "scenario": "partition_one_node",
+      "passed": true,
+      "recovery_ms": 482.803241,
+      "recovery_definition": "partition heal (transports reconnected) to partitioned node holding all 20 jobs",
+      "jobs_enqueued": 20,
+      "jobs_completed_exactly_once": 20,
+      "jobs_lost": 0,
+      "duplicate_jobs": 0,
+      "partition_method": "raft transport layer (hashicorp/raft in-memory transport disconnect, both directions); not toxiproxy, not iptables",
+      "cluster_nodes": 3,
+      "detail": "majority side enqueued 10 more jobs during the partition; partition held 2.5s past the 1s election timeout, partitioned node stayed at 10 and never became leader, then caught up to all 20 after heal; drained exactly once"
+    },
+    {
+      "scenario": "restart_mid_lease",
+      "passed": true,
+      "recovery_ms": 2121.309728,
+      "recovery_definition": "queue close (restart start) to the unacked leased job being leased again after its persisted 2s lease deadline and 100ms retry backoff",
+      "jobs_enqueued": 5,
+      "jobs_completed_exactly_once": 5,
+      "jobs_lost": 0,
+      "duplicate_jobs": 0,
+      "detail": "5 jobs enqueued, 1 leased unacked, queue closed and reopened on the same BoltDB directory; idempotency key re-enqueue returned the original job; all 5 completed exactly once"
+    }
+  ]
+}
