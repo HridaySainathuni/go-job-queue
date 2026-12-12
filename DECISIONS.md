@@ -2,6 +2,54 @@
 
 A log of design decisions for go-job-queue. Newest first.
 
+## 2026-12-12: Load and chaos test design and limits (Milestone 6)
+
+- Choice: the load test drives the single-node persistent BoltDB
+  queue directly from Go. Each worker repeats enqueue, lease, and ack
+  for 3 seconds at 1, 8, and 32 workers, with a 64-byte payload and a
+  fresh temp directory per level. The harness records every enqueued
+  job ID and every acked job ID and fails unless each job is acked
+  exactly once. `bench/load.sh` reproduces the run and writes
+  `bench/results-load.json`. The chaos tests run a 3-node cluster in
+  `internal/cluster/chaos_test.go`. Kill leader and kill follower shut
+  a node down in process. Partition one node disconnects that node at
+  the Raft transport layer in both directions. Restart mid-lease
+  closes and reopens a queue on the same BoltDB directory with one
+  leased job left unacked. `bench/chaos.sh` reproduces the run and
+  writes `bench/results-chaos.json`.
+- Partition method actually used: the hashicorp/raft in-memory
+  transport disconnect, in both directions. It is not toxiproxy and
+  not iptables. The tests run in one process with in-memory Raft
+  stores and transports, so there is no real network, no separate
+  process to kill with a signal, and no disk failure.
+- Why this design: it exercises the real queue, BoltDB persistence,
+  and Raft election and replication code paths with no new
+  infrastructure, and every README number comes from a committed raw
+  results file that a bench script regenerates. Exactly-once
+  accounting in the load harness catches lost and duplicated jobs
+  under concurrency, not just slow ones. In the chaos tests, each
+  surviving replica is checked to hold each job exactly once, and
+  completion is counted by draining the leader queue.
+- What the results showed: load throughput fell from 16,619 jobs/s at
+  1 worker to 12,386 jobs/s at 8 workers and 9,624 jobs/s at
+  32 workers, while iteration p99 rose from 0.220 ms to 5.010 ms and
+  14.513 ms. That is consistent with persist-on-every-mutation plus
+  BoltDB single-writer transactions serializing workers. All four
+  chaos scenarios passed with no job lost and none completed twice.
+  No bugs were found in the queue by these tests.
+- Limits accepted: the load test does not measure the
+  Raft-replicated enqueue path, a network API, larger payloads, or
+  longer sustained runs. Three seconds per level on one 4-CPU machine
+  is a baseline, not a capacity claim. Leases and acks are local to
+  each node, so chaos completion is counted on the leader only.
+  Restart mid-lease recovery includes the persisted 2 second lease
+  deadline and 100 ms retry backoff, so it mostly measures the lease
+  timeout, not restart speed. Chaos job counts are small (20, 20, 20,
+  and 5) and the committed file is one run per scenario. A real
+  network partition tool such as toxiproxy, process-level kills, and
+  replicated lease and ack state are later work, and Relay's final
+  benchmark needs them.
+
 ## 2026-12-09: Prometheus metrics on a private registry (Milestone 5)
 
 - Choice: queue operations update Prometheus counters for enqueue,

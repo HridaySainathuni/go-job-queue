@@ -9,10 +9,12 @@ cluster.
 
 ## Status
 
-Milestone 5 is done: the queue exports Prometheus counters for
-enqueue, lease, ack, nack, dead-letter, and lease-expiration events,
-plus a queue-depth gauge, served at `/metrics` on port 9090 by
-default. Leases, acks, and nacks are still local to each node.
+Milestone 6 is done: load and chaos tests are in `bench/` with raw
+results committed, and the results tables are below. The queue
+exports Prometheus counters for enqueue, lease, ack, nack,
+dead-letter, and lease-expiration events, plus a queue-depth gauge,
+served at `/metrics` on port 9090 by default. Leases, acks, and nacks
+are still local to each node.
 
 ## Replication
 
@@ -79,6 +81,73 @@ default. Leases, acks, and nacks are still local to each node.
 - Not built yet: a Grafana dashboard. The metrics are ready to scrape,
   but no dashboard JSON ships in this milestone.
 
+## Load and chaos tests
+
+Load test, run Dec 12, 2026. Each worker repeats one iteration for
+3 seconds per level: enqueue a 64-byte job with a unique idempotency
+key, lease a ready job, and ack it. The queue is a persistent BoltDB
+queue in a fresh temp directory per level. The run used Go 1.23.4 on
+linux/amd64 with 4 CPUs. Iteration latency is the full
+enqueue plus lease plus ack time. Per-operation p50 and p99 values
+are in the raw file. Every enqueued job was acked exactly once at
+every level, with 0 duplicate acks and 0 jobs left unacked.
+
+| Workers | Jobs completed | Throughput (jobs/s) | Iteration p50 (ms) | Iteration p99 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 49,857 | 16,619 | 0.050 | 0.220 |
+| 8 | 37,162 | 12,386 | 0.064 | 5.010 |
+| 32 | 28,895 | 9,624 | 3.475 | 14.513 |
+
+Throughput falls and tail latency climbs as workers rise. That is
+consistent with the current design, where every mutation persists to
+BoltDB before it returns and BoltDB allows one writer transaction at
+a time. This measures the single-node persistent queue. It does not
+measure the Raft-replicated enqueue path or any network API.
+
+Reproduce with `bench/load.sh`. Raw results are in
+`bench/results-load.json`. Set `GO` to a specific Go binary if `go`
+is not on PATH, for example `GO=/path/to/go sh bench/load.sh`.
+
+Chaos tests, run Dec 11, 2026, on a 3-node cluster. Each scenario
+asserts that no job is lost and no job is completed twice. Leases
+and acks are local to each node, so exactly-once completion is
+counted by draining the leader queue. Every surviving replica is
+separately checked to hold each job exactly once. Recovery time has
+a different definition per scenario, listed under the table.
+
+| Scenario | Result | Recovery (ms) | Jobs enqueued | Completed exactly once | Lost | Duplicates |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kill leader | Pass | 1,916.6 | 20 | 20 | 0 | 0 |
+| Kill follower | Pass | 1.0 | 20 | 20 | 0 | 0 |
+| Partition one node | Pass | 482.8 | 20 | 20 | 0 | 0 |
+| Restart mid-lease | Pass | 2,121.3 | 5 | 5 | 0 | 0 |
+
+- Kill leader: recovery is leader shutdown start to the first
+  post-kill batch of 10 enqueues committed on the new leader. 10 jobs
+  were enqueued before the kill and 10 after. Both survivors held
+  all 20.
+- Kill follower: recovery is follower shutdown start to a post-kill
+  batch of 10 enqueues committed on the unchanged leader. No
+  disruption is expected, and the leader did not change.
+- Partition one node: the partition disconnects one node at the Raft
+  transport layer in both directions, using the hashicorp/raft
+  in-memory transport. It is not toxiproxy and not iptables. The
+  majority side enqueued 10 more jobs during the partition. The
+  partition held 2.5 seconds past the 1 second election timeout. The
+  partitioned node stayed at 10 jobs and never became leader. Recovery
+  is partition heal to the partitioned node holding all 20 jobs.
+- Restart mid-lease: 5 jobs were enqueued and 1 was leased and left
+  unacked. The queue was closed and reopened on the same BoltDB
+  directory. Re-enqueueing the same idempotency key returned the
+  original job. Recovery is queue close to the unacked job being
+  leased again after its persisted 2 second lease deadline and
+  100 ms retry backoff, so most of the 2,121.3 ms is the lease
+  deadline itself.
+
+Reproduce with `bench/chaos.sh`, which runs the chaos tests in
+`internal/cluster/chaos_test.go`. Raw results are in
+`bench/results-chaos.json`.
+
 ## Persistence
 
 - Backend: BoltDB (`go.etcd.io/bbolt` v1.4.0), a single embedded
@@ -114,6 +183,9 @@ default. Leases, acks, and nacks are still local to each node.
   private registry.
 - `cmd/server`: a server entry point that starts the queue, serves
   `/metrics`, and waits for a shutdown signal.
+- `bench/`: the load harness (`bench/load`, run by `bench/load.sh`),
+  the chaos runner (`bench/chaos.sh`), and the committed raw results
+  (`bench/results-load.json`, `bench/results-chaos.json`).
 
 ## Planned milestones
 
@@ -122,7 +194,7 @@ default. Leases, acks, and nacks are still local to each node.
 3. Raft replication (done)
 4. Leases and retries (done)
 5. Metrics (done)
-6. Load and chaos tests
+6. Load and chaos tests (done)
 7. Design writeup
 
 ## Run it
