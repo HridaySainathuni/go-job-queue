@@ -84,8 +84,9 @@ are still local to each node.
   `ready`, `leased`, and `dead` series.
 - Each queue owns a private Prometheus registry, so tests and
   multiple queues in one process do not collide.
-- Not built yet: a Grafana dashboard. The metrics are ready to scrape,
-  but no dashboard JSON ships in this milestone.
+- Dashboard: deploy/grafana/dashboard.json, with a Prometheus
+  scrape config in deploy/prometheus/prometheus.yml. See
+  deploy/README.md.
 
 ## Load and chaos tests
 
