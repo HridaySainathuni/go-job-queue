@@ -1,15 +1,21 @@
 # go-job-queue
 
-A distributed job queue in Go: a gRPC API (enqueue, lease, ack, nack),
-replication across 3 nodes with hashicorp/raft, at-least-once delivery with
-lease timeouts and idempotency keys, a dead-letter queue after N failures,
-persistence with BoltDB or Pebble, Prometheus metrics with a Grafana
-dashboard, load and chaos tests, and Docker Compose for a local 3-node
-cluster.
+A job queue in Go: FIFO leasing with lease timeouts, retries with
+exponential backoff, a dead-letter queue after N failures, idempotency
+keys, BoltDB persistence on every mutation, enqueue replication across
+3 nodes with hashicorp/raft, Prometheus metrics, and load and chaos
+tests with committed raw results. Delivery is at-least-once. Only
+enqueue replicates. Leases, acks, and nacks are local to each node.
+There is no network job API or Docker Compose deployment yet.
+
+The full design, including scope limits and known limitations, is in
+[DESIGN.md](DESIGN.md). Design decisions are logged in
+[DECISIONS.md](DECISIONS.md).
 
 ## Status
 
-Milestone 6 is done: load and chaos tests are in `bench/` with raw
+Milestone 7 is done: the design writeup is in
+[DESIGN.md](DESIGN.md). Load and chaos tests are in `bench/` with raw
 results committed, and the results tables are below. The queue
 exports Prometheus counters for enqueue, lease, ack, nack,
 dead-letter, and lease-expiration events, plus a queue-depth gauge,
@@ -186,6 +192,9 @@ Reproduce with `bench/chaos.sh`, which runs the chaos tests in
 - `bench/`: the load harness (`bench/load`, run by `bench/load.sh`),
   the chaos runner (`bench/chaos.sh`), and the committed raw results
   (`bench/results-load.json`, `bench/results-chaos.json`).
+- `DESIGN.md`: architecture, Raft scope limits, lease and retry
+  semantics, failure modes tested, known limitations, and what
+  changes for production.
 
 ## Planned milestones
 
@@ -195,7 +204,7 @@ Reproduce with `bench/chaos.sh`, which runs the chaos tests in
 4. Leases and retries (done)
 5. Metrics (done)
 6. Load and chaos tests (done)
-7. Design writeup
+7. Design writeup (done)
 
 ## Run it
 
