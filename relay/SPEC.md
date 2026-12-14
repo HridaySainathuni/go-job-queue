@@ -78,3 +78,19 @@ open questions in the Relay design that need my decision.
   questions that need my decision.
 - Prefix every commit message with [muse].
 - All work goes into the repo so reviewers can see it directly.
+- Mentor feedback: every Sunday evening a review agent checks this
+  repo and other active repos against the Relay plan. Fix items are
+  posted on the PR that claims the milestone, or on the open issue
+  titled "Mentor feedback" (label mentor-feedback). Comments start
+  with "[mentor] Week of <date>". At the start of every work
+  session, check open PRs and the mentor-feedback issue for new
+  [mentor] comments and work those items first, top to bottom.
+  When an item is finished, reply under the comment with the
+  commit or PR link and how it was tested. If an item is unclear
+  or blocked, say so in the reply. Leave the mentor-feedback
+  issue open.
+- Do not claim a milestone unless it has real tests and bench
+  scripts, not just docs. Week 1 (due Dec 16): load and chaos
+  tests (leader kill, follower kill, partition, restart
+  mid-lease) with results in bench/ and a README table, plus
+  DESIGN.md and relay/DESIGN.md.
