@@ -94,3 +94,5 @@ open questions in the Relay design that need my decision.
   tests (leader kill, follower kill, partition, restart
   mid-lease) with results in bench/ and a README table, plus
   DESIGN.md and relay/DESIGN.md.
+
+Implementation repo decision, Dec 16 2026: Relay code lives in relay-agent-runtime; this repo stays the queue library and spec home.
