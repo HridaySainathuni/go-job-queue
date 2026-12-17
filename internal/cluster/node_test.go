@@ -153,3 +153,47 @@ func TestThreeNodeClusterReplicatesEnqueueToAll(t *testing.T) {
 
 	waitForJob(t, nodes, job)
 }
+
+// TestDuplicateIdempotencyKeyReturnsExistingJob covers the cluster
+// enqueue path end to end: a second enqueue with a live idempotency
+// key must return the stored original job, not the fresh job the
+// leader generated for the duplicate command.
+func TestDuplicateIdempotencyKeyReturnsExistingJob(t *testing.T) {
+	q := queue.New(0)
+	defer q.Stop()
+
+	addr, transport := raft.NewInmemTransport(raft.NewInmemAddr())
+	node, err := New(Config{
+		ID:        "node1",
+		Address:   addr,
+		Transport: transport,
+		Bootstrap: []raft.Server{{ID: "node1", Address: addr}},
+	}, q)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer node.Shutdown()
+
+	waitFor(t, 10*time.Second, "the single node to elect itself leader", node.IsLeader)
+
+	first, err := node.Enqueue([]byte("payload"), "dup-key")
+	if err != nil {
+		t.Fatalf("first Enqueue: %v", err)
+	}
+	second, err := node.Enqueue([]byte("different payload"), "dup-key")
+	if err != nil {
+		t.Fatalf("duplicate Enqueue: %v", err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("duplicate key returned job %q, want existing job %q", second.ID, first.ID)
+	}
+	if !bytes.Equal(second.Payload, first.Payload) {
+		t.Fatalf("duplicate key returned payload %q, want original %q", second.Payload, first.Payload)
+	}
+	if _, ok := q.Get(second.ID); !ok {
+		t.Fatalf("returned job %q is not stored in the queue", second.ID)
+	}
+	if q.Len() != 1 {
+		t.Fatalf("queue length = %d after duplicate enqueue, want 1", q.Len())
+	}
+}

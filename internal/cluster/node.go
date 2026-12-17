@@ -175,8 +175,10 @@ func (n *Node) Queue() *queue.Queue {
 }
 
 // Enqueue replicates an enqueue of payload through the Raft log and
-// returns the job once the leader has applied it. Only the leader can
-// enqueue; followers return ErrNotLeader.
+// returns the job the FSM applied once the leader has committed it.
+// When idempotencyKey already names a live job, that existing job is
+// returned and no duplicate is stored, matching queue.Enqueue. Only
+// the leader can enqueue; followers return ErrNotLeader.
 func (n *Node) Enqueue(payload []byte, idempotencyKey string) (queue.Job, error) {
 	if !n.IsLeader() {
 		return queue.Job{}, ErrNotLeader
@@ -190,10 +192,22 @@ func (n *Node) Enqueue(payload []byte, idempotencyKey string) (queue.Job, error)
 	if err != nil {
 		return queue.Job{}, fmt.Errorf("cluster: encode enqueue command: %w", err)
 	}
-	if err := n.raft.Apply(data, applyTimeout).Error(); err != nil {
+	future := n.raft.Apply(data, applyTimeout)
+	if err := future.Error(); err != nil {
 		return queue.Job{}, fmt.Errorf("cluster: replicate enqueue: %w", err)
 	}
-	return job, nil
+	// The FSM returns the job it stored, which is the pre-existing job
+	// when the idempotency key deduplicated this command. Return that
+	// job, not the one generated above: on a duplicate key the
+	// generated job was never stored.
+	switch applied := future.Response().(type) {
+	case queue.Job:
+		return applied, nil
+	case error:
+		return queue.Job{}, fmt.Errorf("cluster: apply enqueue: %w", applied)
+	default:
+		return queue.Job{}, fmt.Errorf("cluster: apply enqueue: unexpected FSM response %T", applied)
+	}
 }
 
 // Shutdown stops the Raft instance. It does not stop the queue.

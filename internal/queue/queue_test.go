@@ -155,3 +155,34 @@ func TestLeaseTimeoutRequeuesJob(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestEnqueueAppliedDuplicateReturnsExistingJob pins the FSM apply
+// contract the cluster path relies on: applying a job whose
+// idempotency key or ID is already stored returns the stored job and
+// stores nothing new.
+func TestEnqueueAppliedDuplicateReturnsExistingJob(t *testing.T) {
+	q := New(0)
+	defer q.Stop()
+
+	first := q.EnqueueApplied(Job{ID: "job-1", IdempotencyKey: "dup-key", Payload: []byte("payload")})
+	if first.ID != "job-1" {
+		t.Fatalf("first EnqueueApplied returned %q, want %q", first.ID, "job-1")
+	}
+
+	byKey := q.EnqueueApplied(Job{ID: "job-2", IdempotencyKey: "dup-key", Payload: []byte("different payload")})
+	if byKey.ID != first.ID || string(byKey.Payload) != "payload" {
+		t.Fatalf("duplicate key returned %+v, want existing job %q with original payload", byKey, first.ID)
+	}
+
+	byID := q.EnqueueApplied(Job{ID: "job-1", IdempotencyKey: "other-key", Payload: []byte("different payload")})
+	if byID.ID != first.ID || string(byID.Payload) != "payload" {
+		t.Fatalf("duplicate ID returned %+v, want existing job %q with original payload", byID, first.ID)
+	}
+
+	if q.Len() != 1 {
+		t.Fatalf("queue length = %d after duplicate applies, want 1", q.Len())
+	}
+	if _, ok := q.Get("job-2"); ok {
+		t.Fatal("duplicate-key job job-2 was stored")
+	}
+}
