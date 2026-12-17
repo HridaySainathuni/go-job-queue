@@ -151,13 +151,10 @@ Semantics that follow from the code:
 - `EnqueueApplied`, the path the Raft FSM uses, deduplicates by
   idempotency key and by job ID. Replaying the same log command
   therefore stores the job once.
-- Known defect in the cluster path: `cluster.Node.Enqueue` generates
-  a fresh job ID, appends the command, and returns that job without
-  checking what the FSM applied. If the idempotency key already
-  exists, every replica keeps the original job, but the caller
-  receives the new, unstored job ID. Single-node `Enqueue` returns
-  the existing job correctly. The cluster return value on a duplicate
-  key is wrong today and needs a fix before anything depends on it.
+- `cluster.Node.Enqueue` returns the job the FSM applied, not the
+  fresh job the leader generated for the command. On a duplicate key
+  every replica keeps the original job and the caller receives that
+  existing job, matching single-node `Enqueue`.
 
 ## Persistence
 
@@ -361,25 +358,23 @@ load harness accounting. Run them with `go test ./...`.
 2. Snapshots are empty. No log compaction, no snapshot catch-up for
    new or lagging nodes, and log replay can resurrect consumed jobs
    as described above.
-3. `cluster.Node.Enqueue` returns an unstored job ID on a duplicate
-   idempotency key.
-4. No client API, no server wiring for the cluster, no membership
+3. No client API, no server wiring for the cluster, no membership
    changes, no auth or TLS. The 3-node cluster exists in tests, not
    as a deployment.
-5. At-least-once delivery only. A slow worker and its replacement can
+4. At-least-once delivery only. A slow worker and its replacement can
    both execute the same job. Exactly-once side effects are the
    caller's problem.
-6. One mutex plus one BoltDB writer serialize all mutations.
+5. One mutex plus one BoltDB writer serialize all mutations.
    Throughput drops as concurrency rises. There is no batching,
    group commit, or sharding.
-7. Persist failures panic instead of returning errors.
-8. The depth gauge does not count jobs waiting out retry backoff.
+6. Persist failures panic instead of returning errors.
+7. The depth gauge does not count jobs waiting out retry backoff.
    Dead-letter order is not preserved across a restart. There is no
    dead-letter requeue or purge.
-9. No payload size limit, no job priorities, no delayed jobs beyond
+8. No payload size limit, no job priorities, no delayed jobs beyond
    retry backoff, no blocking lease, and no per-job retry policy or
    backoff jitter.
-10. Metrics cover queue events only. No latency histograms, no Raft
+9. Metrics cover queue events only. No latency histograms, no Raft
     state, no dashboard or alerts.
 
 ## What changes for production
@@ -394,22 +389,20 @@ In rough dependency order:
    `Restore`, then enable log compaction and test a fresh node
    catching up from a snapshot. This also closes the replay
    resurrection hole.
-3. Fix the duplicate-key return value in `cluster.Node.Enqueue` by
-   returning the job the FSM applied, and add a test for it.
-4. Wire the cluster into `cmd/server` behind a real client API with
+3. Wire the cluster into `cmd/server` behind a real client API with
    authentication and TLS, plus membership join and leave. Add
    Docker Compose for a local 3-node cluster so the deployment shape
    is testable.
-5. Decide the durability and throughput trade explicitly. If
+4. Decide the durability and throughput trade explicitly. If
    persist-on-every-mutation is too slow, add group commit with a
    stated loss window, and measure the Raft enqueue path under load,
    not just the single-node queue.
-6. Return persist errors instead of panicking, add a dead-letter
+5. Return persist errors instead of panicking, add a dead-letter
    sequence number and requeue/purge operations, count backoff jobs
    in the depth gauge, and add backoff jitter.
-7. Add latency histograms and Raft metrics, ship a Grafana dashboard,
+6. Add latency histograms and Raft metrics, ship a Grafana dashboard,
    and alert on dead-letter growth and lease expirations.
-8. Harden the failure evidence: process-level kills, a real network
+7. Harden the failure evidence: process-level kills, a real network
    partition tool such as toxiproxy, disk-full and slow-disk cases,
    larger job counts, and repeated runs instead of one run per
    scenario.
