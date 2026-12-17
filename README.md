@@ -1,5 +1,7 @@
 # go-job-queue
 
+[![CI](https://github.com/HridaySainathuni/go-job-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/HridaySainathuni/go-job-queue/actions/workflows/ci.yml)
+
 A job queue in Go: FIFO leasing with lease timeouts, retries with
 exponential backoff, a dead-letter queue after N failures, idempotency
 keys, BoltDB persistence on every mutation, enqueue replication across
