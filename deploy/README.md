@@ -1,6 +1,13 @@
 # Observability
 
-Run the server, then Prometheus and Grafana against it.
+Two ways to run this: the Docker Compose cluster (3 nodes plus
+Prometheus and Grafana, provisioned automatically; see the
+"Run the 3-node cluster" section in the top-level README), or a
+single local server with Prometheus and Grafana pointed at it by
+hand, as below. The Compose scrape config is
+prometheus/prometheus-compose.yml; prometheus/prometheus.yml targets
+a single server on localhost. Grafana provisioning for Compose lives
+in grafana/provisioning/.
 
 1. Start the queue server. It serves metrics at
    http://localhost:9090/metrics by default; pass
