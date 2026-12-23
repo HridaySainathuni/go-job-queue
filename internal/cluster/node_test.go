@@ -197,3 +197,41 @@ func TestDuplicateIdempotencyKeyReturnsExistingJob(t *testing.T) {
 		t.Fatalf("queue length = %d after duplicate enqueue, want 1", q.Len())
 	}
 }
+
+// TestRestartWithExistingDataDirResumes covers the Compose restart
+// path: a node that comes back with its Raft data directory intact
+// must resume from disk instead of failing to bootstrap a second time.
+func TestRestartWithExistingDataDirResumes(t *testing.T) {
+	dir := t.TempDir()
+	addr, transport := raft.NewInmemTransport(raft.NewInmemAddr())
+	cfg := Config{
+		ID:        "node1",
+		Address:   addr,
+		DataDir:   dir,
+		Transport: transport,
+		Bootstrap: []raft.Server{{ID: "node1", Address: addr}},
+	}
+
+	q1 := queue.New(0)
+	defer q1.Stop()
+	first, err := New(cfg, q1)
+	if err != nil {
+		t.Fatalf("first New: %v", err)
+	}
+	waitFor(t, 10*time.Second, "the first node to elect itself leader", first.IsLeader)
+	if _, err := first.Enqueue([]byte("before restart"), "restart-key"); err != nil {
+		t.Fatalf("Enqueue before restart: %v", err)
+	}
+	if err := first.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	q2 := queue.New(0)
+	defer q2.Stop()
+	second, err := New(cfg, q2)
+	if err != nil {
+		t.Fatalf("second New with existing data dir: %v", err)
+	}
+	defer second.Shutdown()
+	waitFor(t, 10*time.Second, "the restarted node to elect itself leader", second.IsLeader)
+}
