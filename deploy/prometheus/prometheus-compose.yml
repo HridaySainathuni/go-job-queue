@@ -1,0 +1,19 @@
+# Prometheus scrape config for the Docker Compose cluster. Targets are
+# the node service names on the Compose network. For a single local
+# server without Compose, use prometheus.yml in this folder instead.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: go-job-queue
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["node1:9090"]
+        labels:
+          node: node1
+      - targets: ["node2:9090"]
+        labels:
+          node: node2
+      - targets: ["node3:9090"]
+        labels:
+          node: node3

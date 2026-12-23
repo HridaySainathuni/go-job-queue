@@ -73,6 +73,10 @@ type Node struct {
 	id    raft.ServerID
 	raft  *raft.Raft
 	queue *queue.Queue
+	// store is the on-disk Raft store to close on Shutdown, nil for
+	// in-memory nodes. Raft itself does not close it, and the BoltDB
+	// file lock would otherwise block a restart on the same data dir.
+	store io.Closer
 }
 
 // New boots a Raft node wrapping q. When cfg.Bootstrap is non-empty the
@@ -91,6 +95,7 @@ func New(cfg Config, q *queue.Queue) (*Node, error) {
 
 	var logStore raft.LogStore
 	var stableStore raft.StableStore
+	var storeCloser io.Closer
 	var snapshotStore raft.SnapshotStore
 	if cfg.DataDir != "" {
 		if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -102,6 +107,7 @@ func New(cfg Config, q *queue.Queue) (*Node, error) {
 		}
 		logStore = store
 		stableStore = store
+		storeCloser = store
 		snaps, err := raft.NewFileSnapshotStore(cfg.DataDir, 2, os.Stderr)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: create snapshot store: %w", err)
@@ -132,12 +138,22 @@ func New(cfg Config, q *queue.Queue) (*Node, error) {
 	}
 
 	if len(cfg.Bootstrap) > 0 {
-		if err := r.BootstrapCluster(raft.Configuration{Servers: cfg.Bootstrap}).Error(); err != nil {
-			return nil, fmt.Errorf("cluster: bootstrap: %w", err)
+		// A node restarting with its data directory intact (for
+		// example a Compose volume) already has a configuration in
+		// its log. Bootstrapping again would fail, so only bootstrap
+		// a fresh node and let a restarted one resume from disk.
+		hasState, err := raft.HasExistingState(logStore, stableStore, snapshotStore)
+		if err != nil {
+			return nil, fmt.Errorf("cluster: check existing state: %w", err)
+		}
+		if !hasState {
+			if err := r.BootstrapCluster(raft.Configuration{Servers: cfg.Bootstrap}).Error(); err != nil {
+				return nil, fmt.Errorf("cluster: bootstrap: %w", err)
+			}
 		}
 	}
 
-	return &Node{id: cfg.ID, raft: r, queue: q}, nil
+	return &Node{id: cfg.ID, raft: r, queue: q, store: storeCloser}, nil
 }
 
 // ID returns this node's Raft server ID.
@@ -210,9 +226,17 @@ func (n *Node) Enqueue(payload []byte, idempotencyKey string) (queue.Job, error)
 	}
 }
 
-// Shutdown stops the Raft instance. It does not stop the queue.
+// Shutdown stops the Raft instance and closes its on-disk store, so
+// the node can restart on the same data directory. It does not stop
+// the queue.
 func (n *Node) Shutdown() error {
-	return n.raft.Shutdown().Error()
+	if err := n.raft.Shutdown().Error(); err != nil {
+		return err
+	}
+	if n.store != nil {
+		return n.store.Close()
+	}
+	return nil
 }
 
 // fsm applies committed log entries to the queue.

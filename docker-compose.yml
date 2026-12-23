@@ -1,0 +1,88 @@
+# 3-node go-job-queue cluster plus Prometheus and Grafana.
+#
+# Each node runs cmd/server in cluster mode: Raft on port 7000 inside
+# the Compose network, HTTP (/metrics, /healthz, POST /enqueue) on
+# 9090, published to the host as 9091/9092/9093. Only enqueue
+# replicates and only the leader accepts it; there is no gRPC API and
+# no lease/ack/nack endpoint. See README.md "Run the 3-node cluster".
+#
+# Validate the wiring without starting anything:
+#   sh deploy/validate-compose.sh
+# Start it:
+#   docker compose up --build
+
+x-node: &node
+  build: .
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/healthz"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+
+x-peers: &peers "node1=node1:7000,node2=node2:7000,node3=node3:7000"
+
+services:
+  node1:
+    <<: *node
+    command: ["-node-id", "node1", "-raft-addr", "node1:7000", "-peers", *peers]
+    ports:
+      - "9091:9090"
+    volumes:
+      - node1-data:/data
+
+  node2:
+    <<: *node
+    command: ["-node-id", "node2", "-raft-addr", "node2:7000", "-peers", *peers]
+    ports:
+      - "9092:9090"
+    volumes:
+      - node2-data:/data
+
+  node3:
+    <<: *node
+    command: ["-node-id", "node3", "-raft-addr", "node3:7000", "-peers", *peers]
+    ports:
+      - "9093:9090"
+    volumes:
+      - node3-data:/data
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus-compose.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - node1
+      - node2
+      - node3
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    restart: unless-stopped
+    environment:
+      # Local development defaults. Change them before exposing this
+      # Grafana anywhere beyond your own machine.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboard.json:/var/lib/grafana/dashboards/dashboard.json:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  prometheus-data:
+  grafana-data:

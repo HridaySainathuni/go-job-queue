@@ -8,7 +8,9 @@ keys, BoltDB persistence on every mutation, enqueue replication across
 3 nodes with hashicorp/raft, Prometheus metrics, and load and chaos
 tests with committed raw results. Delivery is at-least-once. Only
 enqueue replicates. Leases, acks, and nacks are local to each node.
-There is no network job API or Docker Compose deployment yet.
+A Docker Compose file runs the 3-node cluster with Prometheus and
+Grafana. The network surface is minimal HTTP (enqueue, health,
+metrics); there is no gRPC API and no lease, ack, or nack endpoint.
 
 The full design, including scope limits and known limitations, is in
 [DESIGN.md](DESIGN.md). Design decisions are logged in
@@ -45,8 +47,10 @@ are still local to each node.
   library's in-memory stores and transports instead.
 - Not built yet: snapshots carry no state, so log compaction is not
   implemented. Lease, ack, and nack are not replicated; they stay
-  local to each node. There is no server wiring for the cluster yet,
-  so the 3-node cluster exists in tests, not as a runnable deployment.
+  local to each node and have no network endpoint, so a job enqueued
+  through the cluster cannot be leased or acked over the network yet.
+  `cmd/server` runs one cluster member when given `-node-id`,
+  `-raft-addr`, and `-peers`; docker-compose.yml wires up all three.
 
 ## Leases and retries
 
@@ -191,7 +195,11 @@ Reproduce with `bench/chaos.sh`, which runs the chaos tests in
 - `internal/metrics`: Prometheus counters and a queue-depth gauge on a
   private registry.
 - `cmd/server`: a server entry point that starts the queue, serves
-  `/metrics`, and waits for a shutdown signal.
+  `/metrics`, `/healthz`, and `POST /enqueue`, and waits for a
+  shutdown signal. With cluster flags it also starts a Raft node.
+- `docker-compose.yml` and `Dockerfile`: the 3-node cluster plus
+  Prometheus and Grafana, with named volumes per node. Validate the
+  wiring with `sh deploy/validate-compose.sh`.
 - `bench/`: the load harness (`bench/load`, run by `bench/load.sh`),
   the chaos runner (`bench/chaos.sh`), and the committed raw results
   (`bench/results-load.json`, `bench/results-chaos.json`).
@@ -211,11 +219,56 @@ Reproduce with `bench/chaos.sh`, which runs the chaos tests in
 
 ## Run it
 
-Requires Go 1.23 or later.
+Single node. Requires Go 1.23 or later.
 
 ```sh
 go run ./cmd/server
 ```
+
+## Run the 3-node cluster
+
+Requires Docker with Compose.
+
+```sh
+sh deploy/validate-compose.sh   # structural checks, plus docker compose config when Docker is present
+docker compose up --build
+```
+
+What starts:
+
+- `node1`, `node2`, `node3`: queue nodes. Raft runs on port 7000
+  inside the Compose network and is not published to the host. HTTP
+  is published as http://localhost:9091, http://localhost:9092, and
+  http://localhost:9093. Each node keeps its queue and Raft state in
+  its own named volume, so `docker compose down` and a later `up`
+  resume the same cluster. `docker compose down -v` wipes it.
+- Prometheus at http://localhost:9090, scraping `/metrics` on all
+  three nodes with a `node` label per target.
+- Grafana at http://localhost:3000 (admin / admin, local defaults;
+  change them before exposing it). The Prometheus datasource and the
+  Go Job Queue dashboard are provisioned automatically.
+
+Find the leader and enqueue a job. Only the leader accepts enqueues;
+a follower answers 409 with the current leader ID and does not
+forward the request.
+
+```sh
+curl -s localhost:9091/healthz
+# {"is_leader":false,"leader":"node2","node_id":"node1","queue_depth":0}
+
+curl -s -X POST localhost:9092/enqueue \
+  -d '{"payload":"hello","idempotency_key":"first-job"}'
+# {"job_id":"..."}
+
+curl -s localhost:9093/healthz   # queue_depth 1 on every node once replicated
+```
+
+Honest limits of this wiring: enqueue is the only replicated
+operation and the only job operation exposed over HTTP. There is no
+gRPC API. Lease, ack, and nack exist in `internal/queue` but are
+local to each node and have no endpoint, so jobs enqueued here sit
+ready until that wiring is built. Snapshots still carry no state, so
+Raft log compaction is not implemented.
 
 ## Test it
 
